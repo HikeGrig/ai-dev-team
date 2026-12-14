@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# On the worker: send a project's work and the task files back to the main server.
+# Task files are merged line by line first, so lines appended on either side survive.
+# Usage: push-back <project-dir>     (MAIN_HOST=user@host in the env file)
+set -euo pipefail
+. "$(dirname "$0")/../lib/common.sh"
+S=${MAIN_HOST:?set MAIN_HOST}
+rsync -az --update --exclude node_modules --exclude .venv --exclude '*.log' --exclude tmp/ \
+  "$TEAM_HOME/projects/${1:?project dir}/" "$S:ai-team/projects/$1/"
+for f in "$TEAM_HOME"/tasks/*.md; do "$(dirname "$0")/merge-task" "$f" "$S" >/dev/null; done
+rsync -az --update "$TEAM_HOME/tasks/" "$S:ai-team/tasks/"

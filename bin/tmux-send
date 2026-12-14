@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Type a message into a Claude Code tmux pane and make sure it was submitted.
+# A busy Claude can swallow the Enter key, so we press it again until the prompt line is empty.
+# Usage: tmux-send <target, e.g. ai-team:web> <message> [ssh-host]
+set -u
+TARGET=$1 MSG=$2 HOST=${3:-}
+t() { if [ -n "$HOST" ]; then ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST" "tmux $(printf '%q ' "$@")"; else tmux "$@"; fi; }
+pending() {
+  local l
+  l=$(t capture-pane -p -t "$TARGET" | grep '^❯' | tail -1 | sed 's/\xc2\xa0/ /g')  # Claude pads the prompt with a no-break space
+  [[ "$l" =~ ^❯[[:space:]]*[^[:space:]] ]]
+}
+t list-panes -t "$TARGET" >/dev/null 2>&1 || { echo "no tmux window $TARGET" >&2; exit 1; }
+t send-keys -t "$TARGET" -l "$MSG"
+sleep 1
+for _ in 1 2 3 4 5; do
+  t send-keys -t "$TARGET" Enter
+  sleep 2
+  pending || { echo "sent to $TARGET"; exit 0; }
+done
+echo "warning: message still in the $TARGET input box" >&2; exit 1

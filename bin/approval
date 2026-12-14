@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Approval queue. Agents never deploy, post or send on their own: they queue the action here,
+the human gets it in Telegram with Approve / Reject buttons, and only an approved item runs.
+
+  approval new --type T --title "..." --text-file F [--param k=v ...]
+  approval list                 pending items
+  approval approve <id>         run an item (called by the Telegram bot on a tap, or by hand)
+  approval reject <id>
+  approval notify "<text>"      plain message to the human
+
+Types are a whitelist. Params are validated, and nothing from an item is ever run as a shell string.
+"""
+import argparse, json, os, re, secrets, subprocess, sys, time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+from telegram import send  # noqa: E402
+
+HOME = os.path.expanduser(os.environ.get("TEAM_HOME", "~/ai-team"))
+Q = {s: os.path.join(HOME, "approvals", s) for s in ("pending", "done", "rejected")}
+SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
+QA_PASS = os.path.join(HOME, "qa")  # the QA agent writes <site>.pass here when a build is green
+
+
+def run_manual(item):
+    return "the human does this by hand; marked done"
+
+
+def run_deploy_site(item):
+    site = item["params"].get("site", "")
+    if not SLUG.match(site):
+        raise ValueError("bad site name")
+    if not os.path.exists(os.path.join(QA_PASS, f"{site}.pass")):
+        raise RuntimeError(f"no QA pass for {site}: QA has to check the build first")
+    # argv list, never a shell string
+    out = subprocess.run([os.path.join(HOME, "bin", "deploy-site"), site], capture_output=True, text=True, timeout=600)
+    if out.returncode:
+        raise RuntimeError(out.stderr[-500:])
+    return out.stdout[-500:]
+
+
+TYPES = {"manual": run_manual, "deploy_site": run_deploy_site}
+
+
+def path(state, i):
+    if not re.fullmatch(r"[0-9a-f]{8}", i):
+        sys.exit("bad id")
+    return os.path.join(Q[state], f"{i}.json")
+
+
+def cmd_new(a):
+    if a.type not in TYPES:
+        sys.exit(f"unknown type {a.type}; allowed: {', '.join(TYPES)}")
+    params = dict(p.split("=", 1) for p in a.param or [])
+    item = {"id": secrets.token_hex(4), "type": a.type, "title": a.title, "params": params,
+            "text": open(a.text_file, encoding="utf-8").read() if a.text_file else "",
+            "agent": os.environ.get("AGENT", "?"), "created": time.strftime("%Y-%m-%d %H:%M")}
+    os.makedirs(Q["pending"], exist_ok=True)
+    json.dump(item, open(path("pending", item["id"]), "w"), ensure_ascii=False, indent=1)
+    send(f"🟡 {item['agent']} · {item['title']}\n\n{item['text'][:3000]}",
+         buttons=[[{"text": "Approve", "callback_data": f"ok:{item['id']}"},
+                   {"text": "Reject", "callback_data": f"no:{item['id']}"}]])
+    print(item["id"])
+
+
+def move(i, src, dst, **extra):
+    item = json.load(open(path(src, i)))
+    item.update(extra)
+    os.makedirs(Q[dst], exist_ok=True)
+    json.dump(item, open(path(dst, i), "w"), ensure_ascii=False, indent=1)
+    os.remove(path(src, i))
+    return item
+
+
+def cmd_approve(a):
+    item = json.load(open(path("pending", a.id)))
+    try:
+        result = TYPES[item["type"]](item)
+    except Exception as e:  # keep it pending, tell the human why
+        send(f"🔴 {item['title']}: {e}")
+        sys.exit(1)
+    move(a.id, "pending", "done", result=result, done=time.strftime("%Y-%m-%d %H:%M"))
+    send(f"🟢 done · {item['title']}")
+
+
+def cmd_reject(a):
+    item = move(a.id, "pending", "rejected")
+    send(f"⚪ rejected · {item['title']}")
+
+
+def cmd_list(_):
+    d = Q["pending"]
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        it = json.load(open(os.path.join(d, f)))
+        print(f"{it['id']}  {it['created']}  {it['agent']:<10} {it['type']:<12} {it['title']}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    n = s.add_parser("new"); n.add_argument("--type", required=True); n.add_argument("--title", required=True)
+    n.add_argument("--text-file"); n.add_argument("--param", action="append")
+    for c in ("approve", "reject"):
+        s.add_parser(c).add_argument("id")
+    s.add_parser("list")
+    s.add_parser("notify").add_argument("text")
+    a = p.parse_args()
+    if a.cmd == "notify":
+        return send(a.text)
+    {"new": cmd_new, "approve": cmd_approve, "reject": cmd_reject, "list": cmd_list}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

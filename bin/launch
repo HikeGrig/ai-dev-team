@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Start the tmux session: the orchestrator starts right away, every agent window gets its
+# command pre-typed so a small server only runs the Claude sessions that are needed.
+. "$(dirname "$0")/../lib/common.sh"
+tmux kill-session -t "$SESSION" 2>/dev/null; sleep 1
+tmux new-session -d -s "$SESSION" -n orchestrator -x 220 -y 50
+tmux send-keys -t "$SESSION:orchestrator" "cd $TEAM_HOME/orchestrator && claude || bash" Enter
+grep -vE '^\s*(#|$)' "$CONF" | while read -r name dir model; do
+  tmux new-window -t "$SESSION" -n "$name"
+  tmux send-keys -t "$SESSION:$name" "cd $TEAM_HOME/projects/$dir && claude --model $model || bash"
+done
+tmux attach-session -t "$SESSION"

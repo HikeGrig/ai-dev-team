@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Unattended daily loop from cron: each role runs headless (claude -p) one after another,
+# and a short summary of each goes to Telegram.
+#   0 9  * * *  ~/ai-dev-team/bin/daily-run morning
+#   0 19 * * *  ~/ai-dev-team/bin/daily-run evening
+set -u
+. "$(dirname "$0")/../lib/common.sh"
+APR="$(dirname "$0")/approval"
+LOG="$TEAM_HOME/logs/$(date +%F)-${1:-x}.log"; mkdir -p "$TEAM_HOME/logs"
+
+declare -A TASK=(
+  [research]="Daily research run: follow your CLAUDE.md, find the best 3-5 leads, queue each with approval. End with a 5-line summary."
+  [web]="Daily dev run: build the oldest open request in requests/ on the preview host, then hand it to QA. If none, fix one issue QA listed. End with a 5-line summary."
+  [qa]="Daily QA run: test what dev changed today at 390 px and desktop, write <site>.pass only for green builds. End with a 5-line summary."
+)
+case "${1:-}" in
+  morning) ROLES="research" ;;
+  evening) ROLES="web qa" ;;
+  *) echo "usage: $0 morning|evening"; exit 1 ;;
+esac
+
+exec 9>/tmp/ai-dev-team.lock
+flock -n 9 || { echo "$(date) another run is active" >> "$LOG"; exit 0; }
+[ "$(df -m / | awk 'NR==2{print $4}')" -lt 800 ] && { $APR notify "run skipped: disk almost full"; exit 0; }
+
+for r in $ROLES; do
+  DIR=$(agent_field "$r" 2) || continue
+  echo "=== $(date '+%F %T') $r" >> "$LOG"
+  out=$(cd "$TEAM_HOME/projects/$DIR" && AGENT=$r timeout 40m claude -p 9>&- --permission-mode auto \
+        --append-system-prompt "You are the $r agent running unattended from cron. Nobody can answer questions: make sensible choices, queue anything outward-facing with approval, never send or deploy directly. Be brief." \
+        -- "${TASK[$r]}" 2>&1)
+  code=$?
+  echo "$out" >> "$LOG"
+  summary=$(echo "$out" | tail -c 1500)
+  [ $code -ne 0 ] && summary="exit $code. $summary"
+  $APR notify "🤖 $r
+$summary"
+done

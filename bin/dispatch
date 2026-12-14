@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Hand a task to an agent. The task text goes into a file, so no quoting ever reaches the shell.
+# The agent's own Claude Code session (one tmux window per agent) reads the file and does the work.
+# Usage: dispatch <agent> "<task text>"
+set -euo pipefail
+. "$(dirname "$0")/../lib/common.sh"
+AGENT=${1:?agent}; TASK=${2:?task text}
+DIR=$(agent_field "$AGENT" 2) || die "unknown agent $AGENT (see agents.conf)"
+MODEL=${MODEL:-$(agent_field "$AGENT" 3)}
+[ -e "$TEAM_HOME/.disabled-$AGENT" ] && die "$AGENT is disabled (rm $TEAM_HOME/.disabled-$AGENT)"
+
+mkdir -p "$TEAM_HOME/tasks"
+F="$TEAM_HOME/tasks/$(date +%Y%m%d-%H%M%S)-$AGENT.md"
+printf '%s\n' "$TASK" > "$F"
+
+# Some agents run on a second machine when it is reachable
+if [ -n "${WORKER_HOST:-}" ] && [[ " ${WORKER_AGENTS:-} " == *" $AGENT "* ]] \
+   && ssh -o BatchMode=yes -o ConnectTimeout=5 "$WORKER_HOST" true 2>/dev/null; then
+  exec "$(dirname "$0")/remote-dispatch" "$AGENT" "$DIR" "$F" "$MODEL"
+fi
+
+# Don't start yet another Claude on a box that is short of memory or disk
+AVAIL=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+DISK=$(df -m --output=avail / | tail -1)
+
+MSG="New task: read and do $F . Queue anything outward-facing (deploys, messages, posts) with approval, never do it directly. When finished, append a line 'DONE: <one-line result>' to $F."
+
+tmux has-session -t "$SESSION" 2>/dev/null || die "no tmux session $SESSION, run bin/launch"
+tmux list-windows -t "$SESSION" -F '#W' | grep -qx "$AGENT" || tmux new-window -d -t "$SESSION" -n "$AGENT"
+WIN="$SESSION:$AGENT"
+CMD=$(tmux list-panes -t "$WIN" -F '#{pane_current_command}' | head -1)
+if [ "$CMD" = claude ] || [ "$CMD" = node ]; then
+  "$(dirname "$0")/tmux-send" "$WIN" "$MSG" >/dev/null
+  echo "sent to running $AGENT: $F"
+else
+  [ "$AVAIL" -lt 900 ] && { echo "only ${AVAIL} MB RAM free; task saved at $F, not started"; exit 2; }
+  [ "$DISK" -lt 500 ] && { echo "only ${DISK} MB disk free; task saved at $F, not started"; exit 2; }
+  tmux send-keys -t "$WIN" -l "cd $TEAM_HOME/projects/$DIR && claude --model $MODEL"
+  tmux send-keys -t "$WIN" Enter
+  sleep 20   # a prompt passed as an argument is not always submitted, so wait for the UI and type it
+  "$(dirname "$0")/tmux-send" "$WIN" "$MSG" >/dev/null
+  echo "started $AGENT ($MODEL): $F"
+fi

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Task files get lines appended on both machines (follow-ups here, DONE lines there).
+# Before copying one over, add the lines only the other side has, so nothing is lost.
+# Usage: merge-task <local-task-file> <ssh-host>
+set -euo pipefail
+F=$1 H=$2 TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+rsync -a "$H:ai-team/tasks/$(basename "$F")" "$TMP" 2>/dev/null || exit 0   # not on the other side yet
+python3 - "$F" "$TMP" <<'PY'
+import sys
+mine, theirs = sys.argv[1], sys.argv[2]
+rd = lambda p: open(p, encoding="utf-8", errors="surrogateescape").read()
+a, b = rd(mine), rd(theirs)
+have = set(a.splitlines())
+extra = [x for x in b.splitlines() if x.strip() and x not in have]
+if extra:
+    open(mine, "w", encoding="utf-8", errors="surrogateescape").write(a.rstrip("\n") + "\n" + "\n".join(extra) + "\n")
+    print(f"merge-task: kept {len(extra)} line(s) from the other side")
+PY

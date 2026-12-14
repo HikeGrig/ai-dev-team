@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Long-polls Telegram and turns Approve / Reject taps into `approval approve|reject <id>`.
+Only the configured chat is obeyed. Run it as a systemd service."""
+import os, re, subprocess, sys, time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+from telegram import call  # noqa: E402
+
+APPROVAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "approval")
+CHAT = str(os.environ["TELEGRAM_CHAT_ID"])
+offset = 0
+while True:
+    try:
+        r = call("getUpdates", offset=offset, timeout=30, allowed_updates=["callback_query"])
+    except Exception as e:
+        print("poll failed:", e, file=sys.stderr); time.sleep(10); continue
+    for u in r.get("result", []):
+        offset = u["update_id"] + 1
+        q = u.get("callback_query") or {}
+        if str((q.get("from") or {}).get("id")) != CHAT:
+            continue  # somebody else pressed a button: ignore
+        m = re.fullmatch(r"(ok|no):([0-9a-f]{8})", q.get("data", ""))
+        if not m:
+            continue
+        call("answerCallbackQuery", callback_query_id=q["id"], text="working…")
+        subprocess.run([APPROVAL, "approve" if m[1] == "ok" else "reject", m[2]], timeout=900)

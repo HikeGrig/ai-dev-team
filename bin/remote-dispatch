@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Run an agent on the worker machine (called by dispatch). Copies the project and the task there,
+# starts Claude in a tmux window on the worker, and types the task.
+# Usage: remote-dispatch <agent> <project-dir> <task-file> <model>
+set -euo pipefail
+. "$(dirname "$0")/../lib/common.sh"
+AGENT=$1 DIR=$2 F=$3 MODEL=$4 H=$WORKER_HOST WIN="$SESSION:$AGENT"
+EX=(--exclude node_modules --exclude .venv --exclude '*.log' --exclude '*.lock')
+
+ssh "$H" "mkdir -p ai-team/projects/$DIR ai-team/tasks"
+# copy, never mirror: the worker may hold work that was not pulled back yet
+timeout 120 rsync -az --update --max-size=5m "${EX[@]}" "$TEAM_HOME/projects/$DIR/" "$H:ai-team/projects/$DIR/" || true
+"$(dirname "$0")/merge-task" "$F" "$H"   # keep lines the worker already appended (DONE) when a task is re-sent
+rsync -a "$F" "$H:ai-team/tasks/"
+
+TF="ai-team/tasks/$(basename "$F")"
+MSG="New task: read and do ~/$TF . You run on the worker: queue outward steps with approval. When finished, append 'DONE: <one-line result>' to ~/$TF, then run ~/ai-team/bin/push-back $DIR"
+ssh "$H" "tmux has-session -t $SESSION 2>/dev/null || tmux new-session -d -s $SESSION -n main; tmux list-windows -t $SESSION -F '#W' | grep -qx $AGENT || tmux new-window -d -t $SESSION -n $AGENT"
+CMD=$(ssh "$H" "tmux list-panes -t $WIN -F '#{pane_current_command}' | head -1")
+if [ "$CMD" != claude ] && [ "$CMD" != node ]; then
+  ssh "$H" "tmux send-keys -t $WIN -l 'cd ~/ai-team/projects/$DIR && claude --model $MODEL'; tmux send-keys -t $WIN Enter"
+  sleep 25
+  ssh "$H" "tmux send-keys -t $WIN Escape"; sleep 2   # close a startup notice that would swallow the task
+fi
+"$(dirname "$0")/tmux-send" "$WIN" "$MSG" "$H" >/dev/null
+sleep 8
+ssh "$H" "tmux capture-pane -p -t $WIN -S -60" | grep -q "$(basename "$F")" || echo "warning: task not visible in $WIN on $H"
+echo "started $AGENT on $H: $F"

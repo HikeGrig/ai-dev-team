@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Close an agent's Claude session to free memory (each one holds ~350 MB).
+# Usage: agent-exit <agent>
+. "$(dirname "$0")/../lib/common.sh"
+WIN="$SESSION:${1:?agent}"
+tmux send-keys -t "$WIN" Escape; sleep 0.5; tmux send-keys -t "$WIN" C-u; sleep 0.5
+tmux send-keys -t "$WIN" -l "/exit"; sleep 2; tmux send-keys -t "$WIN" Enter
+for _ in 1 2 3 4 5 6; do
+  [ "$(tmux list-panes -t "$WIN" -F '#{pane_current_command}')" != claude ] && { echo "$1 closed"; exit 0; }
+  sleep 3
+done
+# /exit sometimes leaves a fresh session instead of quitting: stop the process directly
+PID=$(pgrep -P "$(tmux list-panes -t "$WIN" -F '#{pane_pid}')" -x claude || true)
+[ -n "$PID" ] && kill -TERM "$PID" && sleep 5
+[ "$(tmux list-panes -t "$WIN" -F '#{pane_current_command}')" != claude ] && { echo "$1 closed (TERM)"; exit 0; }
+echo "$1 still running"; exit 1

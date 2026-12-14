@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Read an agent's latest Claude Code session log and list the mistakes hidden in it:
+failed tool calls, blocked actions, and commands repeated 3+ times. Read-only.
+Only real, repeated mistakes become new rules in that agent's CLAUDE.md.
+Usage: retro <project-dir-name>"""
+import glob, json, os, sys
+from collections import Counter
+
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
+home = os.path.expanduser(os.environ.get("TEAM_HOME", "~/ai-team")).replace("/", "-").replace(".", "-")
+logs = sorted(glob.glob(os.path.expanduser(f"~/.claude/projects/{home}-projects-{sys.argv[1]}/*.jsonl")), key=os.path.getmtime)
+if not logs:
+    sys.exit(f"no session log for {sys.argv[1]}")
+
+calls, errors, blocked = {}, [], []
+for line in open(logs[-1], encoding="utf-8", errors="replace"):
+    try:
+        d = json.loads(line)
+    except ValueError:
+        continue
+    content = (d.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        continue
+    for c in content:
+        if c.get("type") == "tool_use":
+            inp = c.get("input") or {}
+            calls[c["id"]] = (c.get("name"), (inp.get("command") or inp.get("file_path") or inp.get("url") or "")[:160])
+        elif c.get("type") == "tool_result" and c.get("is_error"):
+            text = c.get("content")
+            text = " ".join(x.get("text", "") for x in text) if isinstance(text, list) else str(text)
+            name, arg = calls.get(c.get("tool_use_id"), ("?", ""))
+            (blocked if "denied" in text else errors).append(f"{name}: {arg} → {text.strip()[:140]}")
+
+repeats = [f"{n}: {a}" for (n, a), k in Counter(v for v in calls.values() if v[1]).items() if k >= 3]
+print(f"RETRO {sys.argv[1]} · {len(calls)} tool calls · {len(errors)} errors · {len(blocked)} blocked · {len(repeats)} repeated")
+for title, rows in (("ERRORS", errors), ("BLOCKED", blocked), ("REPEATED 3+", repeats)):
+    if rows:
+        print(f"\n{title}")
+        for r in rows[:12]:
+            print(" -", r.replace("\n", " "))
